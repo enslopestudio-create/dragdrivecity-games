@@ -1,0 +1,112 @@
+name: wab to APK by sorNaz
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout main
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      # 1. Deteksi jenis project (Vite/React TSX/TS atau web statis)
+      - name: Detect and build web
+        id: web
+        run: |
+          set -e
+          echo "== Mendeteksi file web =="
+          find . -type f \( -name "*.html" -o -name "*.css" -o -name "*.ts" -o -name "*.tsx" -o -name "*.js" \) \
+            -not -path "./node_modules/*" -not -path "./.git/*" -not -path "./android/*" | head -50
+
+          WEB_DIR=""
+          HAS_BUILD=false
+          if [ -f package.json ] && node -e "process.exit(require('./package.json').scripts?.build ? 0 : 1)"; then
+            HAS_BUILD=true
+          fi
+
+          if [ "$HAS_BUILD" = true ]; then
+            echo "Mode: project dengan build script (TS/TSX/Vite/dll)"
+            if [ -f package-lock.json ]; then npm ci; else npm install; fi
+            npm run build
+            for d in dist build out; do
+              if [ -d "$d" ]; then WEB_DIR="$d"; break; fi
+            done
+            if [ -z "$WEB_DIR" ]; then
+              echo "Folder hasil build (dist/build/out) tidak ditemukan"; exit 1
+            fi
+          else
+            echo "Mode: web statis (index.html, CSS, JS/TS)"
+            rm -rf www && mkdir www
+            rsync -a --exclude='.git' --exclude='.github' --exclude='node_modules' \
+              --exclude='android' --exclude='www' --exclude='package*.json' ./ www/
+
+            if find www -name "*.ts" -o -name "*.tsx" | grep -q .; then
+              echo "Transpile TS/TSX ke JS dengan esbuild"
+              npm init -y >/dev/null 2>&1 || true
+              npm i -D esbuild
+              find www -type f \( -name "*.ts" -o -name "*.tsx" \) ! -name "*.d.ts" | while read f; do
+                npx esbuild "$f" --outfile="${f%.*}.js" --format=esm --jsx=transform
+                rm "$f"
+              done
+              find www -name "*.html" -exec sed -i -E 's/\.(tsx|ts)(["'"'"'])/.js\2/g' {} +
+            fi
+
+            if [ ! -f www/index.html ]; then
+              echo "index.html tidak ditemukan di root main"; exit 1
+            fi
+            WEB_DIR="www"
+          fi
+
+          echo "WEB_DIR=$WEB_DIR" >> "$GITHUB_OUTPUT"
+          echo "Web siap di: $WEB_DIR"
+
+      # 2. Ubah web jadi Android project dengan Capacitor
+      - name: Setup Capacitor
+        run: |
+          set -e
+          [ -f package.json ] || npm init -y
+          npm i -D @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+
+          REPO_NAME="${GITHUB_REPOSITORY##*/}"
+          SAFE=$(echo "$REPO_NAME" | tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9')
+          [ -z "$SAFE" ] && SAFE="webapp"
+          case "$SAFE" in [0-9]*) SAFE="app$SAFE";; esac
+
+          cat > capacitor.config.json <<EOF
+          {
+            "appId": "com.github.$SAFE",
+            "appName": "$REPO_NAME",
+            "webDir": "${{ steps.web.outputs.WEB_DIR }}"
+          }
+          EOF
+
+          [ -d android ] || npx cap add android
+          npx cap sync android
+
+      # 3. Build APK
+      - name: Build APK (debug)
+        run: |
+          cd android
+          chmod +x gradlew
+          ./gradlew assembleDebug --no-daemon
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: app-debug-apk
+          path: android/app/build/outputs/apk/debug/*.apk
